@@ -286,13 +286,9 @@ phenocal --phenotypes pheno.tsv --pairs snp_pairs.tsv --already-log \
   run says so on stderr. Without it such a run stops with an error.
 
 The cluster table is a `sample<TAB>cluster` TSV, e.g. single-linkage clusters at the
-same bound as `--max-tau`. Tested on held-out twins (fit on half of the clusters,
-score the agreement of cross-lab twins in the other half): on 11 CRyPTIC
-*M. tuberculosis* labs sharing one plate design the robust setting leaves agreement
-unchanged where the default worsens it, and on five *L. monocytogenes* labs with
-real offsets it corrects them as well as the default (see `CHANGELOG.md`). The cost
-is power: with few independent clones per lab pair, edges are dropped and small
-offsets are left uncorrected.
+same bound as `--max-tau`. Which setting to use, and what each one costs, is
+measured in [Validation](#validation) (held-out twin benchmark): the default when
+the labs are known to differ, the robust setting when they may already agree.
 
 ## Outputs
 
@@ -323,6 +319,55 @@ solution, the bootstrap credible intervals, and the data-driven cutoff. It is th
 didactic worked example auto-filled with this run's data. Because it is Markdown
 (with `$...$` math and tables), it **renders directly on GitHub** — no
 compilation, no Docker, just open it.
+
+## Using phenocal before machine learning
+
+Calibrated labels are often the target of a genomic predictor. Calibration
+changes the target, so the evaluation has to be set up so that the gain, if
+any, is measured and not produced by the setup itself.
+
+1. **Split by clonal cluster, not at random.** Near-identical genomes are
+   common in surveillance collections; with a random split many test isolates
+   have a near-clone in training, and the model is rewarded for recognising it.
+   Assign whole clusters (e.g. single linkage at the twin bound) to train or test.
+2. **Fit phenocal on the training isolates only**, once per split, and apply
+   the same offsets to the test isolates. A new isolate is corrected with an
+   offset that was estimated before it arrived; fitting on all isolates lets
+   the test labels shape their own correction.
+3. **Calibrate on the log scale.** With `delta_log10` from `<out>.offsets.tsv`,
+   the calibrated target of an isolate measured in cohort *c* is
+   `log10(value) − δ_c` (this is `value_harmonised` in `<out>.harmonised.tsv`).
+   On log10 MIC every dilution weighs the same and a lab offset is a constant shift.
+4. **Score both models against the same truth.** Calibration narrows the target
+   (on the *Listeria* data below, the standard deviation of the MIC drops from
+   about 6.3 to 0.95 mg/L), so the error measured on each model's own target falls
+   by rescaling alone, and R² on each own target is not comparable either. Compare
+   instead, on the test isolates:
+   - *lab scale*: the calibrated prediction plus the lab's training offset
+     (`ŷ_cal + δ_c`) and the raw prediction, both against the measured
+     `log10(value)`; 10^RMSE reads as a typical fold error;
+   - *common scale*: both against the calibrated value, which answers "how
+     tolerant is this strain";
+   - for categories, the same threshold applied to both on the same scale.
+5. **Repeat the split** (e.g. 5 folds × 3 repeats) and compare paired
+   differences with a test that allows for folds sharing training data
+   (Nadeau–Bengio corrected t-test). A lab left out entirely (leave one cohort
+   out) is the hardest case: calibrate it only from its isolates that have a
+   near-clone in another lab and test on its other isolates.
+6. **Penalised models and feature selection.** A fixed penalty (Lasso or
+   ElasticNet `alpha`) means a much stronger penalty on the narrower calibrated
+   target: with one-hot alleles every coefficient can be zero, the model predicts
+   the mean and a selector keeps arbitrary columns. Standardise the target or
+   choose the penalty by cross-validation within each training fold.
+
+```
+for each split:
+  phenocal --phenotypes train.tsv --profiles alleles.tsv --quick --out fold   # training isolates only
+  y_cal = log10(MIC) - delta_log10[cohort]                                    # train and test
+  fit model: genome -> y_cal (train)
+  score:     y_cal_hat + delta_log10[cohort]  vs  log10(MIC)   (test, lab scale)
+             y_raw_hat                         vs  log10(MIC)   (raw model, same test)
+```
 
 ## Algorithm (per cohort pair, per ruler)
 
@@ -382,9 +427,35 @@ leave the cross-cohort task unevaluable; calibrated labels restore it. Robustnes
 a sweep of the relatedness bound τ, leave-one-edge-out refits, and permutation and
 leakage controls.
 
-The implementation ships an 11-test suite (offset recovery, anchor invariance,
-edge selection, cutoff, cluster-effective recovery) run under CI; `cargo test`
-passes.
+**Held-out twin benchmark (0.1.4).** Clonal clusters are assigned to five folds
+(two repeats); phenocal is fitted on four folds and scored on the cross-lab twins
+of the fifth, by the mean absolute log2 difference between twins before and after
+calibration. A shift added on purpose to two labs measures power.
+
+| Data | Raw | Default | Robust (`--support-unit cluster --min-support 3 --max-tau --unsupported drop --unlinked zero`) |
+|---|---|---|---|
+| *L. monocytogenes*, 5 labs with real offsets | 1.57 | 0.93 (better in 9/10 folds) | 0.91 (10/10) |
+| CRyPTIC *M. tuberculosis*, 13 labs, one plate design, 14 drugs: change in twin difference | – | +0.15 doublings, worse in 13/14 drugs (p < 0.001) | −0.003 (p = 0.84) |
+| CRyPTIC, share of an added shift recovered | – | 98% | 16% |
+
+Where the labs really differ, both settings correct them. Where they already
+agree, the default reads noise and outbreak clones as offsets and makes the data
+worse; the robust setting leaves it unchanged, at the cost of leaving labs with
+few independent clones in common uncalibrated. No single option is enough: the
+four together are needed.
+
+**Machine learning on the *Listeria* data** (2,099 genomes, cgMLST and wgMLST,
+five learners; 15 clone-aware splits, offsets fitted on each training fold,
+scored on the measured MIC as in
+[Using phenocal before machine learning](#using-phenocal-before-machine-learning)):
+the typical fold error falls from 2.47× (raw labels) to 1.76× (calibrated), lower
+in all 450 paired comparisons; with the robust setting 1.79×. The gain holds with
+an independent regression pipeline and when a whole lab is left out of training.
+
+The implementation ships a 26-test suite (offset recovery, anchor invariance,
+edge selection, cutoff, cluster-effective recovery, matrix and profile readers,
+robust edges, and golden outputs that check every default against the previous
+release) run under CI on Linux, macOS and Windows.
 
 ## Citation
 
